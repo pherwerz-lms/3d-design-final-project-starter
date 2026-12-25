@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand-in helper: final project</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #1d2628; background: #fff; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 0 0 .3rem; }
+  section { border: 1px solid #c5cfd1; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  textarea { width: 100%; height: 9rem; font: 12px/1.4 ui-monospace, monospace; box-sizing: border-box; margin-top: .6rem; }
+  button { font: inherit; padding: .3rem .8rem; margin-right: .4rem; }
+  .good { color: #00695c; } .bad { color: #b00020; } #sum { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #c5cfd1; padding: .5rem 0; }
+</style>
+</head>
+<body>
+<h1>Hand-in helper</h1>
+<p>The project form takes text: up to 100,000 characters a file and 300,000 in all. This page reads your files <strong>on your own computer</strong> and makes shorter texts from them. Nothing is sent anywhere, and the page works without the internet.</p>
+<p>STEP files and drawing pages are packed into letters. The last part of this page unpacks them again, for a reviewer. From the STL and G-code files only the facts are kept.</p>
+<p id="sum" role="status">Nothing chosen yet.</p>
+<div id="places"></div>
+<section>
+<h2>For reviewers: unpack a STEP file or a drawing page</h2>
+<p>Paste the whole text of a file such as <code>base-step.txt</code>. You get a file that FreeCAD opens. A text such as <code>base-page.txt</code> gives a page that your browser opens.</p>
+<textarea id="packed" aria-label="A packed text"></textarea>
+<button id="open">Unpack and save</button>
+<p id="opened" role="status"></p>
+</section>
+
+<script id="work">
+// ---- The work. No page and no network needed: the course tests this part by itself. ----
+const LIMIT = 100000, ALL = 300000;
+const tidy = (value, places) => String(Number(value.toFixed(places)));
+
+// A long file, packed: squeezed (gzip) and written in letters (base64). unpack() gives it back.
+async function through(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
+async function pack(text, name) {
+  const packed = await through(new TextEncoder().encode(text), new CompressionStream('gzip'));
+  let letters = '';
+  for (let n = 0; n < packed.length; n += 3000) letters += btoa(String.fromCharCode(...packed.subarray(n, n + 3000)));
+  return `packed file 1\nfile: ${name}\n${letters.replace(/(.{100})/g, '$1\n').trimEnd()}\n`;
+}
+async function unpack(text) {
+  const found = text.replace(/\r/g, '').trim().match(/^packed file 1\nfile: ([\w.-]+)\n([A-Za-z0-9+/=\s]+)$/);
+  if (!found) throw new Error('This is not a text that begins with  packed file 1.');
+  try {
+    const packed = Uint8Array.from(atob(found[2].replace(/\s/g, '')), (letter) => letter.charCodeAt(0));
+    return { name: found[1], text: new TextDecoder().decode(await through(packed, new DecompressionStream('gzip'))) };
+  } catch { throw new Error('This text is not whole.'); }
+}
+
+// A STEP file with the same solid. Left out are the colours, the second way in which FreeCAD writes each edge, and points and lines that are written more than once.
+function leanStep(text) {
+  if (!text.trimStart().startsWith('ISO-10303-21')) throw new Error('This is not a STEP file.');
+  if (!/MANIFOLD_SOLID_BREP|BREP_WITH_VOIDS/.test(text)) throw new Error('There is no solid in this STEP file. Select one body before you export.');
+  if (!/END-ISO-10303-21;\s*$/.test(text)) throw new Error('The STEP file is not whole. Export it again.');
+  const clean = text.replace(/\r/g, ''), from = clean.indexOf('DATA;') + 5, to = clean.lastIndexOf('ENDSEC;'), entries = new Map(), curves = new Map();
+  for (const [, n, body] of clean.slice(from, to).matchAll(/#(\d+)\s*=\s*((?:'(?:[^']|'')*'|[^;'])*);/g)) {
+    const flat = body.replace(/\n\s*/g, ''), curve = flat.match(/^(?:SURFACE_CURVE|SEAM_CURVE)\s*\('[^']*',\s*#(\d+)/);
+    if (curve) curves.set(n, curve[1]);
+    else entries.set(n, flat);
+  }
+  const outside = (body, change) => body.split(/('(?:[^']|'')*')/).map((part, n) => (n % 2 ? part : change(part))).join('');
+  const last = (n) => { while (curves.has(n)) n = curves.get(n); return n; };
+  const shared = /^(?:CARTESIAN_POINT|DIRECTION|VECTOR|LINE|CIRCLE|AXIS2_PLACEMENT_3D|PLANE|CYLINDRICAL_SURFACE)\s*\(\s*''/;
+  for (let more = true; more;) {
+    more = false;
+    const seen = new Map();
+    for (const [n, body] of entries) {
+      const now = outside(body, (part) => part.replace(/#(\d+)/g, (_, k) => `#${last(k)}`));
+      entries.set(n, now);
+      if (!shared.test(now)) continue;
+      if (seen.has(now)) { curves.set(n, seen.get(now)); entries.delete(n); more = true; } else seen.set(now, n);
+    }
+  }
+  const roots = /^(?:SHAPE_DEFINITION_REPRESENTATION|CONTEXT_DEPENDENT_SHAPE_REPRESENTATION|SHAPE_REPRESENTATION_RELATIONSHIP|NEXT_ASSEMBLY_USAGE_OCCURRENCE|APPLICATION_PROTOCOL_DEFINITION|PRODUCT_RELATED_PRODUCT_CATEGORY)\s*\(/;
+  const queue = [...entries].filter(([, body]) => roots.test(body)).map(([n]) => n), used = new Set(queue);
+  while (queue.length) {
+    outside(entries.get(queue.pop()), (part) => {
+      for (const [, n] of part.matchAll(/#(\d+)/g)) {
+        if (!entries.has(n)) throw new Error('The STEP file is not whole. Export it again.');
+        if (!used.has(n)) { used.add(n); queue.push(n); }
+      }
+      return part;
+    });
+  }
+  // New numbers from 1 upwards, in the old order.
+  const kept = [...entries].filter(([n]) => used.has(n)), number = new Map(kept.map(([n], i) => [n, i + 1]));
+  const data = kept.map(([n, body]) => `#${number.get(n)}=${outside(body, (part) => part.replace(/#(\d+)/g, (_, k) => `#${number.get(k)}`))};`);
+  return `${clean.slice(0, from)}\n${data.join('\n')}\n${clean.slice(to)}`;
+}
+const stepText = (text, name) => pack(leanStep(text), name);
+
+// A drawing page of TechDraw, packed exactly as it is.
+async function pageText(text, name) {
+  if (!/<svg[\s>]/.test(text) || !/<\/svg>\s*$/.test(text)) throw new Error('This is not a whole SVG file.');
+  if (!/<text[\s>]/.test(text)) throw new Error('There is no text in this page. Export it with TechDraw, Page, Export Page as SVG.');
+  return pack(text, name);
+}
+
+function readStl(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = bytes.byteLength >= 84 ? view.getUint32(80, true) : 0, points = [];
+  if (count > 0 && bytes.byteLength === 84 + 50 * count) {
+    for (let t = 0; t < count; t += 1) for (let c = 0; c < 3; c += 1) points.push([0, 4, 8].map((step) => view.getFloat32(84 + 50 * t + 12 + 12 * c + step, true)));
+  } else {
+    const text = new TextDecoder().decode(bytes);
+    if (!/^\s*solid\b/.test(text) || !/\bvertex\b/.test(text)) throw new Error('This is not an STL file.');
+    for (const found of text.matchAll(/vertex\s+(\S+)\s+(\S+)\s+(\S+)/g)) points.push([1, 2, 3].map((n) => Number(found[n])));
+  }
+  if (!points.length || points.length % 3 || points.some((p) => p.some((n) => !Number.isFinite(n)))) throw new Error('The STL file is not whole. Export it again.');
+  return points;
+}
+
+// The facts of one mesh: triangles, edges without a partner, size and volume.
+function meshText(bytes, name) {
+  const points = readStl(bytes), edges = new Map(), low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+  let volume = 0;
+  const key = (p) => p.map((n) => tidy(n + 0, 3).replace(/^-0$/, '0')).join(' ');
+  for (let t = 0; t < points.length; t += 3) {
+    const [a, b, c] = points.slice(t, t + 3), names = [a, b, c].map(key);
+    for (const p of [a, b, c]) p.forEach((n, i) => { low[i] = Math.min(low[i], n); high[i] = Math.max(high[i], n); });
+    volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6;
+    if (new Set(names).size < 3) continue;
+    names.forEach((from, i) => { const to = names[(i + 1) % 3]; edges.set(`${from}|${to}`, (edges.get(`${from}|${to}`) ?? 0) + 1); });
+  }
+  let open = 0;
+  for (const [edge, count] of edges) { const [from, to] = edge.split('|'); if ((edges.get(`${to}|${from}`) ?? 0) !== count) open += 1; }
+  return [`mesh facts 1`, `file: ${name}`, `triangles: ${points.length / 3}`, `edges without a partner: ${open}`, `size mm: ${high.map((n, i) => tidy(n - low[i], 2)).join(' x ')}`, `volume mm3: ${tidy(volume, 1)}`, ''].join('\n');
+}
+
+// Follows the file as a printer would, and writes down what it finds, with the lines it read it from.
+function gcodeText(text, name) {
+  const lines = text.replace(/\r/g, '').split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  if (!lines.some((line) => /^G1\s/.test(line))) throw new Error('This is not a G-code file: there is no G1 line in it.');
+  const marker = /^;\s*(LAYER_CHANGE|CHANGE_LAYER|LAYER:-?\d+)\s*$/;
+  const settings = /^;\s*(generated by|generated with|total layer number|total layers count|layer_height|initial_layer_print_height|first_layer_height|wall_loops|perimeters|sparse_infill_density|fill_density|enable_support|support_material|raft_layers|nozzle_temperature|temperature|filament_type|filament_density|filament used|printer_settings_id|print_settings_id|flavor|layer height|filament_diameter)\b/i;
+  const marked = lines.some((line) => marker.test(line));
+  const kept = [], tops = [], nozzle = [], bed = [];
+  let absolute = true, absoluteE = true, x = 0, y = 0, z = 0, e = 0, used = 0, most = 0, started = !marked, waiting = !marked, last = {};
+  lines.forEach((line, index) => {
+    const keep = () => { if (kept.length < 80) kept.push(`${index + 1}: ${line.slice(0, 160)}`); };
+    if (marker.test(line)) { started = true; waiting = true; return; }
+    if (line.startsWith(';')) { if (settings.test(line)) keep(); return; }
+    const words = line.split(';')[0].trim().split(/\s+/);
+    const code = words[0].toUpperCase();
+    const value = (letter) => { const found = words.slice(1).find((word) => word[0].toUpperCase() === letter); return found === undefined ? undefined : Number(found.slice(1)); };
+    if (code === 'G90') { absolute = true; absoluteE = true; }
+    else if (code === 'G91') { absolute = false; absoluteE = false; }
+    else if (code === 'M82') absoluteE = true;
+    else if (code === 'M83') absoluteE = false;
+    else if (code === 'G92') { if (value('E') !== undefined) e = value('E'); if (value('Z') !== undefined) z = value('Z'); }
+    else if (['M104', 'M109', 'M140', 'M190'].includes(code) && (value('S') ?? value('R')) !== undefined) {
+      const heat = value('S') ?? value('R');
+      const which = code === 'M104' || code === 'M109' ? 'nozzle' : 'bed';
+      if (heat > 0) (which === 'nozzle' ? nozzle : bed).push({ heat, first: tops.length <= (waiting && marked ? 0 : 1) && !(tops.length === 1 && waiting && marked) });
+      if (last[code] !== heat) keep();
+      last[code] = heat;
+    } else if (['G0', 'G1', 'G2', 'G3'].includes(code)) {
+      const to = { x: value('X'), y: value('Y'), z: value('Z'), e: value('E') };
+      const flat = to.x !== undefined || to.y !== undefined;
+      if (to.x !== undefined) x = absolute ? to.x : x + to.x;
+      if (to.y !== undefined) y = absolute ? to.y : y + to.y;
+      if (to.z !== undefined) z = absolute ? to.z : z + to.z;
+      let push = 0;
+      if (to.e !== undefined) { push = absoluteE ? to.e - e : to.e; e = absoluteE ? to.e : e + to.e; }
+      used += push;
+      if (used > most) most = used;
+      if (started && flat && push > 0) {
+        const height = Number(z.toFixed(3));
+        if (marked ? waiting : !tops.includes(height)) tops.push(height);
+        waiting = !marked;
+      }
+    }
+  });
+  if (!tops.length || !nozzle.length) throw new Error('No layers or no nozzle temperature were found in this file.');
+  const steps = {};
+  tops.slice(1).forEach((top, n) => { const step = tidy(top - tops[n], 2); steps[step] = (steps[step] ?? 0) + 1; });
+  const common = Object.keys(steps).sort((a, b) => steps[b] - steps[a])[0] ?? tidy(tops[0], 2);
+  const early = nozzle.filter((item) => item.first);
+  const maker = (lines.find((line) => /generated (by|with)/i.test(line)) ?? '; not named').replace(/^;\s*/, '').replace(/ on \d.*$/, '');
+  return [
+    'gcode summary 1', `file: ${name}`, `lines: ${lines.length}`, `maker: ${maker}`, `layers: ${tops.length}`, `first layer: ${tidy(tops[0], 3)}`, `layer height: ${common}`, `top: ${tidy(Math.max(...tops), 3)}`,
+    `nozzle first layer: ${(early[early.length - 1] ?? nozzle[0]).heat}`, `nozzle other layers: ${nozzle[nozzle.length - 1].heat}`, `bed: ${bed.length ? bed[0].heat : 0}`,
+    `filament mm: ${tidy(most, 1)}`, `grams of PLA: ${tidy((most * Math.PI * 0.875 ** 2 * 1.24) / 1000, 2)}`,
+    '-- lines these were read from --', ...kept, '-- top of each layer in mm --', tops.map((top) => tidy(top, 3)).join(' ').replace(/(.{100,}?) /g, '$1\n'), '',
+  ].join('\n');
+}
+</script>
+
+<script>
+const words = (bytes) => new TextDecoder().decode(bytes);
+const PLACES = [
+  ...[['base', 'The base as STEP'], ['lid', 'The lid as STEP, the way it is printed'], ['testpiece', 'The test piece as STEP'], ['base-variant', 'The second base as STEP']].map(([name, what]) => [[`${name}.step`], `${name}-step.txt`, what, (files) => stepText(words(files[0]), `${name}.step`)]),
+  ...[['base', 'The drawing page of the base'], ['lid', 'The drawing page of the lid'], ['assembly', 'The page of the assembly']].map(([name, what]) => [[`${name}.svg`], `${name}-page.txt`, what, (files) => pageText(words(files[0]), `${name}.svg`)]),
+  [['base.stl', 'lid.stl'], 'meshes.txt', 'The two meshes, first the base and then the lid', (files) => meshText(files[0], 'base.stl') + meshText(files[1], 'lid.stl')],
+  ...[['base', 'The G-code of the base'], ['lid', 'The G-code of the lid']].map(([name, what]) => [[`${name}.gcode`], `${name}-gcode.txt`, what, (files) => gcodeText(words(files[0]), `${name}.gcode`)]),
+];
+const lengths = {};
+const total = () => {
+  const sum = Object.values(lengths).reduce((a, b) => a + b, 0), box = document.getElementById('sum');
+  box.className = sum > ALL - 25000 ? 'bad' : 'good';
+  box.textContent = `${Object.keys(lengths).length} of ${PLACES.length} texts, together ${sum.toLocaleString('en')} characters. Leave about 25,000 of the ${ALL.toLocaleString('en')} for the README and the tables.`;
+};
+for (const [from, to, what, make] of PLACES) {
+  const box = document.createElement('section');
+  box.innerHTML = `<h2>${what}</h2><p>Choose ${from.map((name) => `<code>${name}</code>`).join(' and ')}. The page makes <code>${to}</code>.</p>${from.map((name) => `<input type="file" aria-label="${name}">`).join(' ')}<p class="say" role="status"></p>`;
+  const say = box.querySelector('.say'), inputs = [...box.querySelectorAll('input')];
+  const go = async () => {
+    box.querySelectorAll('textarea, button').forEach((old) => old.remove());
+    delete lengths[to];
+    say.textContent = '';
+    total();
+    const files = inputs.map((input) => input.files[0]);
+    if (files.some((file) => !file)) return;
+    try {
+      const text = await make(await Promise.all(files.map(async (file) => new Uint8Array(await file.arrayBuffer()))));
+      const area = Object.assign(document.createElement('textarea'), { value: text, readOnly: true });
+      const fits = text.length <= LIMIT;
+      lengths[to] = text.length;
+      total();
+      say.className = `say ${fits ? 'good' : 'bad'}`;
+      say.textContent = `${to}: ${text.length.toLocaleString('en')} characters. ` + (fits ? 'It fits.' : 'Too long for the form. The lesson "Milestone 4 self-check: review, slices and the second board" says what to take away.');
+      const copy = Object.assign(document.createElement('button'), { textContent: 'Copy the text' });
+      copy.addEventListener('click', () => { area.select(); document.execCommand('copy'); copy.textContent = 'Copied'; });
+      const save = Object.assign(document.createElement('button'), { textContent: `Save as ${to}` });
+      save.addEventListener('click', () => {
+        const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: to });
+        link.click();
+      });
+      box.append(copy, save, area);
+    } catch (error) {
+      say.className = 'say bad';
+      say.textContent = error.message;
+    }
+  };
+  inputs.forEach((input) => input.addEventListener('change', go));
+  document.getElementById('places').append(box);
+}
+document.getElementById('open').addEventListener('click', async () => {
+  const say = document.getElementById('opened');
+  try {
+    const { name, text } = await unpack(document.getElementById('packed').value);
+    Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text])), download: name }).click();
+    say.className = 'good';
+    say.textContent = `${name}: ${text.length.toLocaleString('en')} characters. Your browser saves it.`;
+  } catch (error) {
+    say.className = 'bad';
+    say.textContent = error.message;
+  }
+});
+</script>
+</body>
+</html>
